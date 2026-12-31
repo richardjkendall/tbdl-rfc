@@ -1,6 +1,6 @@
-# Time-bound data lending protocol: RFC draft v0.2
+# Time-bound data lending protocol: RFC draft v0.3
 
-Dec 30, 2026 · Richard Kendall
+Dec 31, 2026 · Richard Kendall
 
 ## Abstract
 
@@ -14,7 +14,28 @@ The aim is that data stolen from the business is useless. Copied files reveal no
 
 TBDL does not control data that a lease releases in raw form. It does limit what any one party can put together: data is lent in separate leases, so that nobody holds both who a person is and something else about them, and records at different parties join only through references made for one transaction. An onward party that needs personal data, such as a courier, holds its own lease, signed by the owner at the same checkout.
 
-**Status:** discussion draft, revised after a test build on AWS Nitro Enclaves (see Proof of concept). It has had no cryptographic review and has not been submitted to any standards body. The capitalised words MUST, SHOULD and MAY are normative, as in RFC 2119 and RFC 8174.
+**Status:** discussion draft, revised after a test build on AWS Nitro Enclaves (see Appendix F). It has had no cryptographic review and has not been submitted to any standards body. The capitalised words MUST, SHOULD and MAY are normative, as in RFC 2119 and RFC 8174.
+
+**How this document is organised:** Part 1 is the protocol. Part 2 holds the appendices: one way to publish enrolment keys (DNSSEC), platform notes, a worked example, compliance notes, related work and the test build. v0.3 reorganises v0.2 for reading; the protocol is unchanged.
+
+## TBDL at a glance
+
+Decryption needs two secrets, and neither sits with the business:
+
+- **K\_neg**, a secret sealed to the VM’s own key at checkout. Only the attested VM can open it, so stolen files and colluding nodes cannot decrypt.
+- **S\_b**, a secret split between n key nodes so that any t can rebuild it. The nodes release their shares only to the attested VM, for one allowed operation, inside the lease’s window, and erase them when the lease ends.
+
+![TBDL architecture: roles and what passes between them](architecture.png)
+
+A lease runs in three phases:
+
+1. **Set up:** the owner’s wallet checks the VM’s proofs, both parties sign the lease, and the wallet seals K\_neg to the VM and one set of shares to each node. The business stores the encrypted data and the sealed K\_neg.
+2. **Grant:** for each use, the VM proves what it is running, with a fresh nonce from each node. Each node checks the lease, its own clock, the operation and the budget, then seals its shares to the VM. The VM decrypts, runs the one operation and returns only its typed output.
+3. **End:** at `not_after`, or when the owner revokes the lease, the nodes stop granting and erase their shares. From then on no key exists.
+
+Two sets of rules sit on top: operations are fixed in the lease, and no lease or output may join who a person is with where they live or other facts about them. A party that needs the address, such as a courier, gets its own lease at the same checkout.
+
+# Part 1: Protocol
 
 ## Problem and scope
 
@@ -41,20 +62,6 @@ The main use case is a member of the public giving personal data to an online bu
 | Input | A value supplied at grant time to a check, such as a code given at the door |
 | Field class | What a lent field is: an identifier, a locator, another attribute, or an episodic reference (see Keeping identity apart) |
 
-## Related work
-
-The core idea is not new. TEEKAP already combines threshold key shares, attested environments and shares that are discarded on expiry. TBDL’s case rests on specifying an interoperable protocol and closing specific gaps, not on a new mechanism.
-
-| Work | What it already does | What TBDL adds or changes |
-| --- | --- | --- |
-| [TEEKAP](https://ar5iv.labs.arxiv.org/html/1911.09305), 2019 | A committee holds key shares, checks policy and discards shares on expiry | A clock-based window, a wire-level lease, a negotiated secret and output rules; nodes need not run in enclaves |
-| [D-GATE](https://arxiv.org/pdf/2311.12647), 2023 | Attested time and location limits, using a mesh of external clocks | Key release itself depends on the clock check |
-| [Styx](https://arxiv.org/html/2604.04082v1), 2026 | Policies travel with data; untrusted code runs in WebAssembly; derived data is checked | Time expiry and threshold key holders |
-| [RFC 9334](https://www.rfc-editor.org/rfc/rfc9334.html) (RATS) | Roles and freshness models for attestation | Used as is |
-| [RFC 10049](https://www.rfc-editor.org/rfc/rfc10049.html) (Roughtime), 2026 | Signed, nonce-bound time checked across several servers; Experimental status | An optional way for nodes to check their clocks |
-
-A first search found IETF drafts on attestation formats and attested TLS, but no draft for time-bound data leases. That search was brief, so a fuller review of standards and patents is needed before any novelty claim.
-
 ## Threat model
 
 The attacker is a thief, and the processor is assumed to be honest but fallible. It will not attack its own VM, but it may be breached, keep data too long, or employ someone who misuses their access.
@@ -67,19 +74,11 @@ The attacker is a thief, and the processor is assumed to be honest but fallible.
 | Key nodes | Fail or be corrupted, up to t − 1 of n | Reach t corrupted before shares are erased |
 | Outsider | Read and alter all traffic | Break standard cryptography |
 
-This assumption about the processor matters. The [TEE.fail](https://tee.fail/) researchers used a memory-bus interposer costing under US$1,000 to extract an Intel attestation key and forge a TDX quote. Leases therefore name the processor’s enrolled VMs, so that a thief cannot move stolen files and keys to hardware they control. A processor that is not trusted needs the stricter profile described under Operations and profiles.
+This assumption about the processor matters. The [TEE.fail](https://tee.fail/) researchers used a memory-bus interposer costing under US$1,000 to extract an Intel attestation key and forge a TDX quote. Leases therefore name the processor’s enrolled VMs, so that a thief cannot move stolen files and keys to hardware they control. A processor that is not trusted needs the stricter profile described under Operations.
 
 The default is n = 3 and t = 2. Service continues with one node offline. Compromising two nodes before expiry is still not enough to decrypt, because the VM’s private key is also needed.
 
-## Architecture
-
-Decryption needs two secrets that never sit with the business: the VM’s own private key, and shares from enough key nodes. The business may host the VM, but it cannot read the key inside.
-
-![TBDL architecture: roles and what passes between them](architecture.png)
-
-The gatekeeper opens the negotiated secret with the VM’s key and fetches the key shares itself. The business stores only sealed data, so its key store holds nothing that can decrypt.
-
-## Lease and key schedule
+## Lease
 
 The time window lives in the signed lease, and every batch key is bound to that lease. Changing any term changes the key, so decryption fails.
 
@@ -97,15 +96,15 @@ The time window lives in the signed lease, and every batch key is bound to that 
 | `hardware_roots`, `platforms` | Accepted hardware makers, and the processor’s enrolled VMs |
 | `budget` | Maximum grants, and grants in flight (a grant ends with a “done” message or a timeout) |
 | `nodes`, `threshold` | The n key nodes and the number t needed |
-| `share_root` | Merkle root of commitments to every key share |
-| vm\_key, enrolment\_key | The public key held inside the enrolled VMs, and the business’s offline key that enrolled them |
-| domain | The business’s domain, where its enrolment key is published |
+| `share_root` | Hash of the table of commitments to every key share |
+| `vm_key`, `enrolment_key` | The public key held inside the enrolled VMs, and the business’s offline key that enrolled them |
+| `domain` | The business’s domain, where its enrolment key is published |
 
 Parameters MUST be fixed in the lease. If a business could vary them, a few questions such as “is income above X?” would reveal the exact value.
 
-The owner signs the lease and the processor countersigns it. The encoding is proposed as CBOR with COSE signatures. An implementation that signs JSON instead MUST use one canonical form: sorted keys, no spaces, UTF-8, integers only (RFC 8785 restricted to integers), with every time in whole milliseconds since 1970 UTC. Python and JavaScript otherwise print the same values differently, which breaks signatures.
+The owner signs the lease and the processor countersigns it. Everything signed MUST be encoded as canonical JSON: sorted keys, no spaces, UTF-8, integers only (RFC 8785 restricted to integers), with every time in whole milliseconds since 1970 UTC. Python and JavaScript otherwise print the same values differently, which breaks signatures.
 
-### Key schedule
+## Key schedule
 
 For each lease, the owner generates:
 
@@ -120,49 +119,35 @@ Requirements:
 
 - The owner MUST generate new secrets and re-encrypt the data for every lease. Reusing a key would let one lease open another’s data.
 - Each batch MUST use authenticated encryption, with the lease hash and batch number as associated data.
-- Shares MUST be sealed separately to each node. HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.html)) is proposed, with the lease hash in its `info` input.
+- Shares MUST be sealed separately to each node with HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.html)), with the lease hash in its `info` input.
 - Nodes MUST erase all shares for a lease at `not_after` or on revocation, including from backups.
 
-### The VM key
+## The VM key
 
 The VM key binds a lease to the business’s own VMs, so a genuine VM run by anyone else cannot decrypt. It is a key pair generated inside the VM, and its private half MUST never leave protected memory except as set out below.
 
-1. **Attest:** the hardware signs Evidence that this VM, running the agreed gatekeeper, holds the key. The VM MUST attest afresh when asked, because verifiers refuse Evidence older than their freshness bound (5 minutes for Nitro).
+1. **Attest:** the hardware signs Evidence that this VM, running the agreed gatekeeper, holds the key. The VM MUST attest afresh when asked, because verifiers refuse Evidence older than their freshness bound.
 2. **Enrol:** the business signs the VM’s hardware identity with an offline enrolment key. This key MUST be separate from the key that signs requests.
 3. **Share:** a business SHOULD run at least two enrolled VMs with the same VM key. Before a transfer, each VM MUST verify the other’s Evidence and enrolment. Checking both ways stops a thief from obtaining the key, or planting one they know.
-4. **Restart:** a VM MAY save its key, encrypted under a key that only the same chip running the same code can derive. AMD SEV-SNP lets a guest [request a derived key](https://dri.freedesktop.org/docs/drm/virt/coco/sev-guest.html) for this kind of use. Support on Intel TDX still needs to be confirmed. AWS Nitro Enclaves offer no such key, so a restarted enclave loses every lease made to it (see Open issues).
+4. **Restart:** a VM MAY save its key, encrypted under a key that only the same chip running the same code can derive. Platforms differ here (see Appendix B).
 5. **Rotate:** VMs SHOULD create a new key at regular intervals for new leases, and erase each old key once its last lease ends.
 
 New gatekeeper code cannot recover an old key. The previous version has to keep running until its leases end.
 
 If every VM holding the key is lost, the data cannot be recovered and the owner must be asked again. This is deliberate, because any backup outside the VMs would be a target for theft.
 
-### Publishing the enrolment key
+## Enrolment
 
-A business publishes its enrolment key in two places that must agree, so changing its website alone achieves nothing. No new root authority is needed, because DNSSEC records are already signed in a chain from the DNS root.
-
-| Where | What it holds |
-| --- | --- |
-| DNSSEC-signed record at `_tbdl.<domain>` | A hash of the enrolment key |
-| Well-known file on the business’s website | The full key, enrolled VMs, their proofs, any signed key change, the approved gatekeeper builds and the revoked builds, both lists signed by the enrolment key |
-| Public log kept by each key node | Every key seen for each domain, in an append-only hash chain |
+Nodes and wallets must know which VMs and which gatekeeper builds the business has approved, from a source that a thief who controls the business’s servers cannot change.
 
 Requirements:
 
-- Nodes MUST look up both places themselves, check the DNSSEC signatures and refuse any lease that uses a different key.
+- Nodes MUST obtain the enrolment key, and the lists of approved and revoked gatekeeper builds signed by it, from a source the processor’s own servers cannot forge, and refuse any lease that uses a different key.
 - Nodes MUST check that the enrolment key has signed every VM named in a lease.
 - Nodes MUST refuse a lease or grant whose gatekeeper build is not on the signed approved list, or is on the signed revocation list. Without the approved list, a modified gatekeeper could name its own hash in a lease. Nodes MUST keep every revocation list they have seen, so deleting the list from a hacked website undoes nothing.
-- A wallet SHOULD validate DNSSEC on the customer’s device, which [RFC 6698](https://www.rfc-editor.org/rfc/rfc6698.txt) recommends for similar key records. A web page cannot do this, so it MUST require at least t nodes to agree.
-- Nodes SHOULD compare their logs, so that a false answer shown to one node is noticed.
+- A change of enrolment key that the old key has not signed MUST NOT take effect at once, so that the business can notice and stop it.
 
-| Change | Rule |
-| --- | --- |
-| Signed by the old key | Takes effect immediately |
-| Not signed, such as a lost key | Raises an alert and waits 72 hours; the old key stays valid meanwhile |
-| Withdrawn before the wait ends | Cancelled |
-| Old key revoked as stolen | No new leases until a new key has completed the wait |
-
-Where a domain does not use DNSSEC, nodes MAY compare lookups from different networks and apply the waiting period to the first key as well. This is weaker, and the lease MUST record that it was used. An industry body or regulator MAY also sign the key in sectors where the legal identity of the business matters.
+Appendix A sets out one way to meet these requirements, using DNSSEC and a well-known file. The test build used it.
 
 ## Protocol flow
 
@@ -181,10 +166,10 @@ Every grant needs fresh approval from at least t nodes, so stopping approval sto
 
 1. The VM boots, and the hardware measures the gatekeeper and its operations.
 2. The processor names an operation, and any input the operation takes, and signs the request. The gatekeeper creates a temporary key pair and collects a random nonce from each node.
-3. The hardware signs Evidence covering the gatekeeper hash. Its report data holds a hash of the temporary public key, lease hash, operation, parameters, input, batch list and all node nonces. The hash keeps it within the hardware’s limit (512 bytes is the stricter of the values AWS documents).
+3. The hardware signs Evidence covering the gatekeeper hash. Its report data holds a hash of the temporary public key, lease hash, operation, parameters, input, batch list and all node nonces. The hash keeps it within the hardware’s size limit.
 4. Each node independently checks the request against the table below. If every check passes, it records the grant as in flight and seals its shares, with a one-time “done” token, to the temporary public key.
 5. The gatekeeper opens the sealed K\_neg with the VM key. It SHOULD do this before contacting any node, so that a VM without the key does not spend the budget.
-6. The gatekeeper checks each share against `share_root`, rebuilds the batch keys and decrypts the batches. Where `issuers` applies, it verifies the issuer’s signature. Any reply it cannot read, or a share that fails its commitment, counts as that node’s refusal, and the gatekeeper goes on to the next node.
+6. The gatekeeper checks each share against its commitment, rebuilds the batch keys and decrypts the batches. Where `issuers` applies, it verifies the issuer’s signature. Any reply it cannot read, or a share that fails its commitment, counts as that node’s refusal, and the gatekeeper goes on to the next node.
 7. The operation runs on only the fields the lease says it reads. Anything it sends to a recipient is sealed to that recipient’s key and padded to a fixed block size, so the processor’s network can read neither its content nor its length. An identifier the business needs back, such as a tracking number, is made inside the VM and sealed in with the delivery, because the recipient may be offline.
 8. The gatekeeper checks each output’s type and returns only the permitted outputs. It then sends each approving node its “done” token, tells every other node to release the nonce it issued, and erases the keys and plaintext.
 
@@ -201,9 +186,7 @@ Every grant needs fresh approval from at least t nodes, so stopping approval sto
 | Fields | The data does not match the fields the lease declares (checked by the gatekeeper after decryption) |
 | Budget | The grant would exceed the total or in-flight limit; each try of a check with input counts |
 
-A nonce a node issued but was never asked to use MUST be released or expire quickly. Otherwise a delayed copy of the request can spend that node’s budget, although it cannot read anything.
-
-In the terms of [RFC 9334](https://www.rfc-editor.org/rfc/rfc9334.html), the VM is the Attester and each node acts as both Verifier and Relying Party. Nonces are used because, as that RFC notes, many trusted environments have no internal clock they can rely on.
+Each node keeps its own counters; nodes do not coordinate. A nonce a node issued but was never asked to use MUST be released or expire quickly. Otherwise a delayed copy of the request can spend that node’s budget, although it cannot read anything.
 
 ### Ending a lease
 
@@ -216,27 +199,24 @@ In the terms of [RFC 9334](https://www.rfc-editor.org/rfc/rfc9334.html), the VM 
 A business often needs someone else to finish the job: a courier needs the address. Rather than letting the business’s VM send plaintext onwards, the owner’s wallet signs one lease per party that will see personal data, all at the same checkout.
 
 1. The business’s offer names the onward party and carries that party’s terms and VM proofs. The wallet checks them as it checks the business’s own.
-2. Each lease holds only that party’s batches, split by the rules in Keeping identity apart. For a delivery, the shop’s lease holds the name and email; the courier’s lease holds the address and a delivery code the wallet makes, and no identifier at all.
+2. Each lease holds only that party’s batches, split by the rules in Keeping identity apart.
 3. Each lease is encrypted for that party’s own attested VM, and its shares are sealed to the nodes it names. The same node network MAY serve both leases.
 4. Each lease SHOULD use a fresh owner key, so the parties cannot link the leases by key.
 5. The wallet hands the onward party’s envelope to the business, which stores it unopened and forwards it when needed. It cannot read it: its VM lacks that lease’s key.
-6. The onward party runs its own operations under its own lease, with the same node checks. Its outputs return to the business: for a courier, a tracking number.
+6. The onward party runs its own operations under its own lease, with the same node checks. Its outputs return to the business.
 
-No delegation is needed, because every lease carries the owner’s signature, and the owner can end each one directly. The onward party must be known at checkout, or chosen from a short list the owner signs. Its VM key must also last until the work is done, which is an open issue for leases held for days. In a test build each extra lease added about 1.8 seconds to checkout over the internet.
+No delegation is needed, because every lease carries the owner’s signature, and the owner can end each one directly. The onward party must be known at checkout, or chosen from a short list the owner signs. Its VM key must also last until the work is done, which is an open issue for leases held for days. Appendix C works through a shop and a courier.
 
-## Operations and profiles
+## Operations
 
 Operations act on the data inside the VM, so the business gets the outcome without holding the data. Decrypted data that never enters the business’s systems cannot leak through their logs, exports or backups.
 
-| Need | Kind | What the VM does | What the business sees |
-| --- | --- | --- | --- |
-| Deliver a parcel | Act | The courier’s VM, under the courier’s lease, prints a label for its driver: the address and a tracking reference, not the name | A tracking number |
-| Confirm the parcel reaches the right person | Check with input | The driver types the delivery code the person gives; the courier’s VM compares it with the code in its lease | Yes or no |
-| Contact the customer | Act | Sends the message to the named mailer | Delivery status |
-| Check age or income | Check | Runs the check against a threshold fixed in the lease | Yes or no |
-| Place a value in a range | Band | Picks one label from a list fixed in the lease | One label, such as “25–64” |
-| Staff must read a document | Release | Displays it without a download | The document, which can still be photographed |
-| Anything else | Release | Releases a listed field | The raw value, with no further control |
+| Kind | What the VM does | What the business sees |
+| --- | --- | --- |
+| Act | Sends data to a named recipient, sealed to its key | A receipt of fixed format, such as a tracking number or “sent” |
+| Check | Tests a field against a value fixed in the lease, or against input given at grant time | Yes or no |
+| Band | Picks one label from a list fixed in the lease | One label, such as “25–64” |
+| Release | Hands over a listed field | The raw value, with no further control |
 
 Requirements:
 
@@ -280,14 +260,7 @@ Rules:
 4. **No stable links.** Each lease SHOULD use a fresh owner key, and parties receive only episodic references for one another’s records. Two parties can then join their records only by colluding, and only for that one transaction.
 5. **Watch combinations.** Attributes that single a person out without any identifier, such as a full date of birth with a postcode, SHOULD NOT go to one party. Use a band or a check instead. This cannot always be checked mechanically, so wallets SHOULD warn about it.
 
-Wallets and nodes MUST check rules 1 to 3 against the declared classes, and MUST refuse a lease that declares a well-known field, such as a name, email, passport number or address, in a weaker class. The gatekeeper MUST refuse data that does not match the declared fields.
-
-| Need | Split into | What each party can tie together |
-| --- | --- | --- |
-| Deliver a parcel and email the buyer | Shop: name, email. Courier: address, delivery code | Shop: a name to an email. Courier: an address to a code. Neither: a name to an address |
-| Check age for a restricted product | Shop: the ID credential, read only by checks | Yes or no for “over 18”, “ID not expired”, “name matches” |
-| Verify a passport for an account | The passport as a credential in its own lease, read only by checks | That the document is valid and belongs to the account holder, never the number with a place |
-| Confirm the person at the door | An episodic delivery code in the courier’s lease | Whether the code matches |
+Wallets and nodes MUST check rules 1 to 3 against the declared classes, and MUST refuse a lease that declares a well-known field, such as a name, email, passport number or address, in a weaker class. The gatekeeper MUST refuse data that does not match the declared fields. Appendix C shows the usual splits.
 
 Limits: the person who opens the door is seen by the driver; a business and an onward party who collude can join one transaction through its episodic reference; and a class is only as good as the wallet that declares it.
 
@@ -311,14 +284,14 @@ Copied files are the best-defended case. Live access during the lease is the mai
 | Checks across several leases | One test per field within a lease | Several leases with different thresholds still narrow a value; nodes could keep a per-owner count, at a privacy cost |
 | Guessing the input to a check | Each try spends one grant; the input is bound into the Evidence | Up to the budget’s worth of guesses, or more within the overspend bound below |
 | Ciphertext kept for future attacks | 256-bit symmetric keys and Shamir shares | Recorded key exchanges, unless post-quantum key exchange is used |
-| Website hacked to swap the enrolment key | The key must match the DNSSEC record | A thief who controls the DNS account and is not noticed for 72 hours |
+| Website hacked to swap the enrolment key | The key must match a source the website cannot change (Appendix A: the DNSSEC record) | A thief who controls that source and is not noticed during the waiting period |
 | Checkout page hacked to copy what customers type | A wallet outside the page seals the data first | Customers without a wallet are exposed as they type |
 
 Enrolling a VM MUST require a key that is kept offline and separate from the processor’s request-signing key. Otherwise a thief with the key store could enrol their own hardware.
 
 ### Counting without consensus
 
-Nodes can keep separate counters, but the processor can then overspend by sending different grants to different groups of nodes. If each node allows C grants and f nodes are corrupt, the total is at most:
+Nodes keep separate counters, so the processor can overspend by sending different grants to different groups of nodes. If each node allows C grants and f nodes are corrupt, the total is at most:
 
 ```latex
 G_{max} = C \cdot \frac{n-f}{t-f}, \qquad f < t
@@ -333,7 +306,69 @@ With n = 3 and t = 2, that is 1.5 C with honest nodes and 2 C with one corrupt n
 - **Accountability:** receipts SHOULD record which query ran and when, but MUST NOT contain personal data.
 - **Law:** a valid lease shows what was agreed. It does not show that consent or another legal basis exists.
 
-## Compliance evidence
+# Part 2: Appendices
+
+## Appendix A. Enrolment by DNSSEC
+
+This profile meets the Enrolment requirements. A business publishes its enrolment key in two places that must agree, so changing its website alone achieves nothing. No new root authority is needed, because DNSSEC records are already signed in a chain from the DNS root.
+
+| Where | What it holds |
+| --- | --- |
+| DNSSEC-signed record at `_tbdl.<domain>` | A hash of the enrolment key |
+| Well-known file on the business’s website | The full key, enrolled VMs, their proofs, any signed key change, the approved gatekeeper builds and the revoked builds, both lists signed by the enrolment key |
+| Public log kept by each key node | Every key seen for each domain, in an append-only hash chain |
+
+Requirements:
+
+- Nodes MUST look up both places themselves, check the DNSSEC signatures and refuse any lease that uses a different key.
+- A wallet SHOULD validate DNSSEC on the customer’s device, which [RFC 6698](https://www.rfc-editor.org/rfc/rfc6698.txt) recommends for similar key records. A web page cannot do this, so it MUST require at least t nodes to agree.
+- Nodes SHOULD compare their logs, so that a false answer shown to one node is noticed.
+
+| Change | Rule |
+| --- | --- |
+| Signed by the old key | Takes effect immediately |
+| Not signed, such as a lost key | Raises an alert and waits 72 hours; the old key stays valid meanwhile |
+| Withdrawn before the wait ends | Cancelled |
+| Old key revoked as stolen | No new leases until a new key has completed the wait |
+
+Where a domain does not use DNSSEC, nodes MAY compare lookups from different networks and apply the waiting period to the first key as well. This is weaker, and the lease MUST record that it was used. An industry body or regulator MAY also sign the key in sectors where the legal identity of the business matters.
+
+## Appendix B. Platform notes
+
+| Topic | AWS Nitro Enclaves | AMD SEV-SNP | Intel TDX |
+| --- | --- | --- | --- |
+| Evidence freshness | Verifiers refuse Evidence older than 5 minutes, so the VM attests on request | Not checked in this draft | Not checked in this draft |
+| Report data limit | 512 bytes, the stricter of the values AWS documents; TBDL puts a hash there | Not checked in this draft | Not checked in this draft |
+| Saving the VM key across a restart | No suitable key: a restarted enclave loses every lease made to it (see Open issues) | A guest can [request a derived key](https://dri.freedesktop.org/docs/drm/virt/coco/sev-guest.html) | Still to be confirmed |
+
+In the terms of [RFC 9334](https://www.rfc-editor.org/rfc/rfc9334.html), the VM is the Attester and each node acts as both Verifier and Relying Party. Nonces are used because, as that RFC notes, many trusted environments have no internal clock they can rely on.
+
+## Appendix C. Worked example: a shop and a courier
+
+A customer buys from an online shop, which posts the parcel by courier and emails the customer. The wallet signs two leases at checkout.
+
+| Need | Kind | What the VM does | What the business sees |
+| --- | --- | --- | --- |
+| Deliver a parcel | Act | The courier’s VM, under the courier’s lease, prints a label for its driver: the address and a tracking reference, not the name | A tracking number |
+| Confirm the parcel reaches the right person | Check with input | The driver types the delivery code the person gives; the courier’s VM compares it with the code in its lease | Yes or no |
+| Contact the customer | Act | Sends the message to the named mailer | Delivery status |
+| Check age or income | Check | Runs the check against a threshold fixed in the lease | Yes or no |
+| Place a value in a range | Band | Picks one label from a list fixed in the lease | One label, such as “25–64” |
+| Staff must read a document | Release | Displays it without a download | The document, which can still be photographed |
+| Anything else | Release | Releases a listed field | The raw value, with no further control |
+
+The rules in Keeping identity apart decide how the data is split between leases:
+
+| Need | Split into | What each party can tie together |
+| --- | --- | --- |
+| Deliver a parcel and email the buyer | Shop: name, email. Courier: address, delivery code | Shop: a name to an email. Courier: an address to a code. Neither: a name to an address |
+| Check age for a restricted product | Shop: the ID credential, read only by checks | Yes or no for “over 18”, “ID not expired”, “name matches” |
+| Verify a passport for an account | The passport as a credential in its own lease, read only by checks | That the document is valid and belongs to the account holder, never the number with a place |
+| Confirm the person at the door | An episodic delivery code in the courier’s lease | Whether the code matches |
+
+The shop’s lease holds the name and email; the courier’s lease holds the address and a delivery code the wallet makes, and no identifier at all. The shop stores the courier’s envelope unopened and forwards it when the order ships. The courier’s VM prints the label and returns a tracking number to the shop. In a test build each extra lease added about 1.8 seconds to checkout over the internet.
+
+## Appendix D. Compliance evidence
 
 TBDL can give a business evidence that supports its privacy obligations, but it does not discharge them. This section covers Australia only, is not legal advice, and needs review by a privacy lawyer.
 
@@ -348,7 +383,19 @@ Two cautions apply:
 - **The business still holds the data.** The regulator’s guidance treats control of a record as holding it, even when it is stored elsewhere. Hosting a VM that can use the data probably meets that test during the lease.
 - **Some records must be kept.** Where a law requires retention, the lease MUST NOT end before that period, or the required record must be kept separately.
 
-## Alternatives rejected
+## Appendix E. Related work and alternatives
+
+The core idea is not new. TEEKAP already combines threshold key shares, attested environments and shares that are discarded on expiry. TBDL’s case rests on specifying an interoperable protocol and closing specific gaps, not on a new mechanism.
+
+| Work | What it already does | What TBDL adds or changes |
+| --- | --- | --- |
+| [TEEKAP](https://ar5iv.labs.arxiv.org/html/1911.09305), 2019 | A committee holds key shares, checks policy and discards shares on expiry | A clock-based window, a wire-level lease, a negotiated secret and output rules; nodes need not run in enclaves |
+| [D-GATE](https://arxiv.org/pdf/2311.12647), 2023 | Attested time and location limits, using a mesh of external clocks | Key release itself depends on the clock check |
+| [Styx](https://arxiv.org/html/2604.04082v1), 2026 | Policies travel with data; untrusted code runs in WebAssembly; derived data is checked | Time expiry and threshold key holders |
+| [RFC 9334](https://www.rfc-editor.org/rfc/rfc9334.html) (RATS) | Roles and freshness models for attestation | Used as is |
+| [RFC 10049](https://www.rfc-editor.org/rfc/rfc10049.html) (Roughtime), 2026 | Signed, nonce-bound time checked across several servers; Experimental status | An optional way for nodes to check their clocks |
+
+A first search found IETF drafts on attestation formats and attested TLS, but no draft for time-bound data leases. That search was brief, so a fuller review of standards and patents is needed before any novelty claim.
 
 | Alternative | Why it was rejected as the default |
 | --- | --- |
@@ -365,7 +412,7 @@ Two cautions apply:
 | Mixing the VM’s identity or signature into the key | Both are public, so a thief can supply them; only a secret held inside the VM helps |
 | Backing up the VM key with the business | It would recreate the key store that the design makes worthless |
 
-## Proof of concept
+## Appendix F. Proof of concept
 
 A test build ran the protocol on AWS Nitro Enclaves in `ap-southeast-2`, with real DNSSEC for the business’s domain, two key nodes on separate machines reached over the internet, and a checkout page that seals data in the browser. Every test that needs a real enclave passed with the enclave out of debug mode and its measurement matched against a local build.
 
@@ -390,19 +437,24 @@ Simulated in the test: sharing the VM key between VMs, recovery after a restart,
 - [ ] **Legal review:** does erasing the keys satisfy APP 11.2, and what must be retained?
 - [ ] **Budget:** are separate counters enough, or is a shared count needed?
 - [ ] **Post-quantum:** which hybrid key exchange should be mandatory?
+- [ ] **Encoding for a standards track:** canonical JSON matches the test build; would CBOR with COSE signatures suit a standards body better?
 - [ ] **Venue:** IETF, another standards body, or an industry specification?
 
-## Changes from v0.1
+## Changes
 
-| Area | Change | Why |
-| --- | --- | --- |
-| Onward parties | Parallel, pre-signed leases | Couriers held plaintext outside any lease |
-| Identity | Field classes; no lease or output joins who to where or what; credentials read only by checks; episodic references | Combining data is what makes a leak harmful |
-| Operations | Kinds, fields read, one test per field, typed outputs, input for checks | Several checks, or a mislabelled output, could reveal a value; a door check needs input |
-| Grants | “Done” token, nonce release, malformed reply counts as refusal | Found in the test build |
-| Enrolment key | Signed approved and revoked build lists in the well-known file | A modified gatekeeper could name its own hash |
-| VM key | Fresh attestation on request | Nitro Evidence expires after 5 minutes |
-| Encoding | Canonical JSON rules where JSON is signed | Signatures broke between Python and JavaScript |
+| Version | Area | Change | Why |
+| --- | --- | --- | --- |
+| v0.3 | Structure | Protocol in Part 1; DNSSEC enrolment, platform notes, a worked example, compliance, related work and the test build moved to appendices; a summary at the start | Easier to read; the protocol is unchanged |
+| v0.3 | Enrolment | Requirements stated for any source the business’s servers cannot forge; DNSSEC is one profile (Appendix A) | Separates the rule from one way of meeting it |
+| v0.3 | Encoding | Canonical JSON only, as the test build signs it; CBOR with COSE moved to Open issues | One encoding, matching the code |
+| v0.3 | Key schedule | HPKE for sealing shares, and `share_root` as a hash of the commitment table, as built | The text described less than the code does |
+| v0.2 | Onward parties | Parallel, pre-signed leases | Couriers held plaintext outside any lease |
+| v0.2 | Identity | Field classes; no lease or output joins who to where or what; credentials read only by checks; episodic references | Combining data is what makes a leak harmful |
+| v0.2 | Operations | Kinds, fields read, one test per field, typed outputs, input for checks | Several checks, or a mislabelled output, could reveal a value; a door check needs input |
+| v0.2 | Grants | “Done” token, nonce release, malformed reply counts as refusal | Found in the test build |
+| v0.2 | Enrolment key | Signed approved and revoked build lists in the well-known file | A modified gatekeeper could name its own hash |
+| v0.2 | VM key | Fresh attestation on request | Nitro Evidence expires after 5 minutes |
+| v0.2 | Encoding | Canonical JSON rules where JSON is signed | Signatures broke between Python and JavaScript |
 
 ## References
 
@@ -415,10 +467,9 @@ Opened while preparing this draft:
 - [D-GATE: Decentralized Geolocation and Time Enforcement for Usage Control](https://arxiv.org/pdf/2311.12647)
 - [Styx: Collaborative and Private Data Processing With TEE-Enforced Sticky Policy](https://arxiv.org/html/2604.04082v1)
 - [TEE.fail](https://tee.fail/)
+- [OAIC: APP Guidelines, Chapter 11](https://www.oaic.gov.au/privacy/australian-privacy-principles/australian-privacy-principles-guidelines/chapter-11-app-11-security-of-personal-information)
+- [OAIC: Notifiable Data Breach scheme, Part 4](https://www.oaic.gov.au/privacy/privacy-guidance-for-organisations-and-government-agencies/preventing-preparing-for-and-responding-to-data-breaches/data-breach-preparation-and-response/part-4-notifiable-data-breach-ndb-scheme)
+- [Linux kernel: SEV guest API](https://dri.freedesktop.org/docs/drm/virt/coco/sev-guest.html)
+- [RFC 6698: DNS-Based Authentication of Named Entities (DANE)](https://www.rfc-editor.org/rfc/rfc6698.txt)
 
-* [OAIC: APP Guidelines, Chapter 11](https://www.oaic.gov.au/privacy/australian-privacy-principles/australian-privacy-principles-guidelines/chapter-11-app-11-security-of-personal-information)
-* [OAIC: Notifiable Data Breach scheme, Part 4](https://www.oaic.gov.au/privacy/privacy-guidance-for-organisations-and-government-agencies/preventing-preparing-for-and-responding-to-data-breaches/data-breach-preparation-and-response/part-4-notifiable-data-breach-ndb-scheme)
-* [Linux kernel: SEV guest API](https://dri.freedesktop.org/docs/drm/virt/coco/sev-guest.html)
-* [RFC 6698: DNS-Based Authentication of Named Entities (DANE)](https://www.rfc-editor.org/rfc/rfc6698.txt)
-
-Named but not checked for this draft: RFC 2119 and RFC 8174 (requirement words), RFC 5869 (HKDF), RFC 8949 (CBOR), RFC 9052 (COSE) and Shamir’s secret sharing.
+Named but not checked for this draft: RFC 2119 and RFC 8174 (requirement words), RFC 5869 (HKDF), RFC 8949 (CBOR) and RFC 9052 (COSE), and Shamir’s secret sharing.
